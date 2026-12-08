@@ -48,6 +48,7 @@ def train_one_epoch(
 ):
     if len(loader) == 0:
         raise ValueError("Training DataLoader is empty")
+
     if accumulation_steps < 1:
         raise ValueError("accumulation_steps must be >= 1")
 
@@ -98,12 +99,12 @@ def train_one_epoch(
         )
 
         if update_now:
-            # Normalize the accumulated gradients.
+            # Normalize accumulated gradients.
             for parameter in model.parameters():
                 if parameter.grad is not None:
                     parameter.grad.div_(pending_samples)
 
-            # Returns norm BEFORE clipping.
+            # Returns gradient norm before clipping.
             grad_norm = nn.utils.clip_grad_norm_(
                 model.parameters(),
                 max_grad_norm,
@@ -137,6 +138,7 @@ def train_one_epoch(
         "accuracy": correct / count,
     }, optimizer_step
 
+
 @torch.inference_mode()
 def evaluate(model, loader, device):
     """Evaluate ART; class 0 = H1, class 1 = H2."""
@@ -151,7 +153,7 @@ def evaluate(model, loader, device):
     confidence_sum = 0.0
     count = 0
 
-    # Rows: true labels, columns: predicted labels
+    # Rows: true labels; columns: predicted labels.
     confusion = torch.zeros(2, 2, dtype=torch.long)
 
     for batch in loader:
@@ -181,7 +183,8 @@ def evaluate(model, loader, device):
         ).reshape(2, 2)
 
         probabilities = torch.softmax(
-            logits.float(), dim=1
+            logits.float(),
+            dim=1,
         )
 
         confidence_sum += (
@@ -202,7 +205,10 @@ def evaluate(model, loader, device):
         recall = tp / support if support else 0.0
 
         denominator = support + predicted
-        f1 = 2 * tp / denominator if denominator else 0.0
+        f1 = (
+            2 * tp / denominator
+            if denominator else 0.0
+        )
 
         recalls.append(recall)
         f1_scores.append(f1)
@@ -213,10 +219,13 @@ def evaluate(model, loader, device):
         "macro_f1": sum(f1_scores) / 2,
         "recall_h1": recalls[0],
         "recall_h2": recalls[1],
-        "pred_h1_rate": confusion[:, 0].sum().item() / count,
+        "pred_h1_rate": (
+            confusion[:, 0].sum().item() / count
+        ),
         "mean_confidence": confidence_sum / count,
         "confusion_matrix": confusion.tolist(),
     }
+
 
 def setup_wandb_metrics(run):
     if run is None:
@@ -225,7 +234,7 @@ def setup_wandb_metrics(run):
     run.define_metric("epoch")
     run.define_metric("optimizer_step")
 
-    # Epoch-level metrics
+    # Epoch-level metrics.
     epoch_metrics = (
         "train/loss",
         "train/accuracy",
@@ -248,7 +257,7 @@ def setup_wandb_metrics(run):
             step_metric="epoch",
         )
 
-    # Optimizer-update metrics
+    # Optimizer-update metrics.
     for name in (
         "train/learning_rate",
         "train/grad_norm",
@@ -276,17 +285,46 @@ def fit(
     run=None,
     scheduler=None,
     print_every=1,
+    selection_metric="loss",
 ):
-    """Train and select the best checkpoint by validation loss."""
+    """
+    Train, validate, checkpoint and early-stop an ART model.
+
+    selection_metric="loss":
+        Select the lowest validation loss.
+
+    selection_metric="accuracy":
+        Select the highest validation accuracy.
+        Break accuracy ties using lower validation loss.
+
+    Returns the model with the selected checkpoint restored.
+
+    The default remains "loss" for compatibility with
+    previous experiments.
+    """
+
+    # -------------------------------------------------------
+    # 1. Validate settings
+    # -------------------------------------------------------
 
     if epochs < 1:
         raise ValueError("epochs must be >= 1")
 
     if patience is not None and patience < 1:
-        raise ValueError("patience must be positive or None")
+        raise ValueError(
+            "patience must be positive or None"
+        )
 
-    if min_delta < 0 or print_every < 1:
-        raise ValueError("Invalid stopping/logging settings")
+    if min_delta < 0:
+        raise ValueError("min_delta must be >= 0")
+
+    if print_every < 1:
+        raise ValueError("print_every must be >= 1")
+
+    if selection_metric not in ("loss", "accuracy"):
+        raise ValueError(
+            "selection_metric must be 'loss' or 'accuracy'"
+        )
 
     device = torch.device(device)
     model.to(device)
@@ -297,29 +335,61 @@ def fit(
         exist_ok=True,
     )
 
-    # Existing smoke-test calls remain compatible.
-    # For full experiments, supply a separate training
-    # evaluation loader with shuffle=False.
     if train_eval_loader is None:
         train_eval_loader = train_loader
 
+    # -------------------------------------------------------
+    # 2. W&B setup
+    # -------------------------------------------------------
+
     setup_wandb_metrics(run)
+
+    if run is not None:
+
+        # NEW: Automatically record the actual selection
+        # criterion in the experiment configuration.
+        run.config.update(
+            {
+                "checkpoint_selection_metric":
+                    selection_metric,
+            },
+            allow_val_change=True,
+        )
+
+        run.summary["selection/metric"] = (
+            f"val/{selection_metric}"
+        )
+        run.summary["selection/min_delta"] = min_delta
 
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
 
+    # -------------------------------------------------------
+    # 3. Checkpoint tracking
+    # -------------------------------------------------------
+
+    # Metrics associated with the selected checkpoint.
     best_loss = math.inf
     best_accuracy = None
     best_epoch = None
+
+    # NEW: Track absolute observed best values separately.
+    # These may belong to different epochs.
+    observed_min_loss = math.inf
+    observed_max_accuracy = -math.inf
 
     epochs_without_improvement = 0
     optimizer_step = 0
     history = []
 
+    # -------------------------------------------------------
+    # 4. Training loop
+    # -------------------------------------------------------
+
     for epoch in range(1, epochs + 1):
+
         start = time.perf_counter()
 
-        # 1. Train: weights change during this pass.
         train, optimizer_step = train_one_epoch(
             model,
             train_loader,
@@ -332,14 +402,14 @@ def fit(
             scheduler=scheduler,
         )
 
-        # 2. Evaluate training and validation datasets
-        # with the same fixed end-of-epoch model.
+        # Training-set evaluation in evaluation mode.
         train_eval = evaluate(
             model,
             train_eval_loader,
             device,
         )
 
+        # Official validation set.
         val = evaluate(
             model,
             val_loader,
@@ -351,44 +421,108 @@ def fit(
 
         elapsed = time.perf_counter() - start
 
-        # 3. Save the best validation-loss checkpoint.
-        improved = val["loss"] < best_loss - min_delta
+        # ---------------------------------------------------
+        # 5. Track observed metrics
+        # ---------------------------------------------------
+
+        observed_min_loss = min(
+            observed_min_loss,
+            val["loss"],
+        )
+
+        observed_max_accuracy = max(
+            observed_max_accuracy,
+            val["accuracy"],
+        )
+
+        # ---------------------------------------------------
+        # 6. Check for improvement
+        # ---------------------------------------------------
+
+        if selection_metric == "loss":
+
+            improved = (
+                val["loss"] < best_loss - min_delta
+            )
+
+        else:
+
+            # Primary criterion: validation accuracy.
+            accuracy_improved = (
+                best_accuracy is None
+                or val["accuracy"] > best_accuracy + min_delta
+            )
+
+            # Tie-breaker: lower validation loss.
+            accuracy_tied_with_lower_loss = (
+                best_accuracy is not None
+                and val["accuracy"] == best_accuracy
+                and val["loss"] < best_loss
+            )
+
+            improved = (
+                accuracy_improved
+                or accuracy_tied_with_lower_loss
+            )
+
+        # ---------------------------------------------------
+        # 7. Save selected checkpoint
+        # ---------------------------------------------------
 
         if improved:
+
             best_loss = val["loss"]
             best_accuracy = val["accuracy"]
             best_epoch = epoch
+
             epochs_without_improvement = 0
 
-            torch.save({
-                "epoch": epoch,
-                "model_state_dict": model.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "val_loss": best_loss,
-                "val_accuracy": best_accuracy,
-            }, checkpoint_path)
+            torch.save(
+                {
+                    "epoch": best_epoch,
+                    "model_state_dict": model.state_dict(),
+                    "optimizer_state_dict":
+                        optimizer.state_dict(),
+                    "val_loss": best_loss,
+                    "val_accuracy": best_accuracy,
+                    "selection_metric": selection_metric,
+                },
+                checkpoint_path,
+            )
 
             if run is not None:
+
+                # Existing metric names for compatibility.
+                # These refer to the selected checkpoint.
                 run.summary["best/val_loss"] = best_loss
-                run.summary["best/val_accuracy"] = best_accuracy
+                run.summary["best/val_accuracy"] = (
+                    best_accuracy
+                )
                 run.summary["best/epoch"] = best_epoch
+
+                # NEW: Explicitly named selected metrics.
+                run.summary["selected/val_loss"] = best_loss
+                run.summary["selected/val_accuracy"] = (
+                    best_accuracy
+                )
+                run.summary["selected/epoch"] = best_epoch
 
         else:
             epochs_without_improvement += 1
 
-        # 4. Calculate all epoch-level metrics.
+        # ---------------------------------------------------
+        # 8. Log training and validation metrics
+        # ---------------------------------------------------
+
         metrics = {
             "epoch": epoch,
 
-            # Online training metrics
             "train/loss": train["loss"],
             "train/accuracy": train["accuracy"],
 
-            # Evaluation-mode training metrics
             "train/eval_loss": train_eval["loss"],
             "train/eval_accuracy": train_eval["accuracy"],
 
-            # Validation metrics
             "val/loss": val["loss"],
             "val/accuracy": val["accuracy"],
             "val/macro_f1": val["macro_f1"],
@@ -397,12 +531,10 @@ def fit(
             "val/pred_h1_rate": val["pred_h1_rate"],
             "val/mean_confidence": val["mean_confidence"],
 
-            # Generalization
             "diagnostics/accuracy_gap": (
                 train_eval["accuracy"] - val["accuracy"]
             ),
 
-            # Efficiency
             "system/epoch_seconds": elapsed,
         }
 
@@ -411,39 +543,70 @@ def fit(
         if run is not None:
             run.log(metrics)
 
+            # NEW: Absolute best observed values.
+            run.summary["observed/min_val_loss"] = (
+                observed_min_loss
+            )
+            run.summary["observed/max_val_accuracy"] = (
+                observed_max_accuracy
+            )
+
+        # ---------------------------------------------------
+        # 9. Print epoch results
+        # ---------------------------------------------------
+
         if epoch == 1 or epoch % print_every == 0:
+
             print(
                 f"Epoch {epoch:03d} | "
                 f"train loss={train['loss']:.4f} "
                 f"acc={train['accuracy']:.3f} | "
                 f"val loss={val['loss']:.4f} "
                 f"acc={val['accuracy']:.3f} | "
-                f"best epoch={best_epoch}"
+                f"best epoch={best_epoch} "
+                f"(by val/{selection_metric})"
             )
 
-        # 5. Early stopping
+        # ---------------------------------------------------
+        # 10. Early stopping
+        # ---------------------------------------------------
+
         if (
             patience is not None
             and epochs_without_improvement >= patience
         ):
+
             print(
-                f"Early stopping: no validation-loss "
-                f"improvement in {patience} epochs."
+                "Early stopping: no checkpoint-selection "
+                f"improvement in {patience} epochs "
+                f"(val/{selection_metric})."
             )
+
             break
 
-    # 6. Restore best model weights.
+    # -------------------------------------------------------
+    # 11. Restore selected checkpoint
+    # -------------------------------------------------------
+
     state = torch.load(
         checkpoint_path,
         map_location=device,
         weights_only=True,
     )
 
-    model.load_state_dict(state["model_state_dict"])
+    model.load_state_dict(
+        state["model_state_dict"]
+    )
 
-    # 7. Run-level W&B summaries
+    # -------------------------------------------------------
+    # 12. Final W&B summary
+    # -------------------------------------------------------
+
     if run is not None:
-        run.summary["train/optimizer_steps"] = optimizer_step
+
+        run.summary["train/optimizer_steps"] = (
+            optimizer_step
+        )
 
         if device.type == "cuda":
             run.summary["system/peak_gpu_memory_gib"] = (
@@ -451,10 +614,17 @@ def fit(
                 / (1024**3)
             )
 
+    # -------------------------------------------------------
+    # 13. Return results
+    # -------------------------------------------------------
+
     return {
         "best_epoch": best_epoch,
         "best_val_loss": best_loss,
         "best_val_accuracy": best_accuracy,
+        "selection_metric": selection_metric,
+        "observed_min_val_loss": observed_min_loss,
+        "observed_max_val_accuracy": observed_max_accuracy,
         "optimizer_steps": optimizer_step,
         "checkpoint": str(checkpoint_path),
         "history": history,
